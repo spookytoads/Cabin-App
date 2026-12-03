@@ -171,6 +171,7 @@
     const { data: isMember } = await sb.rpc("is_member");
     if (!isMember && !state.isOwner) { renderPending(); return; }
     await loadProfile();
+    await loadManageNames();
     renderApp();
     if (needsOnboarding()) { await refreshNews(false); onboardingModal(); }
     else { await refreshNews(true); }
@@ -198,6 +199,16 @@
       data = r.data;
     }
     state.profile = data || { id: state.user.id, email: state.user.email, full_name: "", color: PALETTE[0], news_seen_at: "2000-01-01" };
+  }
+
+  // Which booking names (besides their own) this person may edit, granted by
+  // the owner's family tree. Keyed by normalized name for quick lookup.
+  async function loadManageNames() {
+    state._manageNames = {};
+    try {
+      const { data } = await sb.rpc("my_manageable_names");
+      (data || []).forEach((n) => { if (n) state._manageNames[normKey(n)] = 1; });
+    } catch (e) {}
   }
 
   /* ---------------- onboarding ---------------- */
@@ -258,6 +269,7 @@
     const who = document.querySelector(".who"); if (who) who.textContent = firstName();
     closeModal();
     toast("You're all set! 🎉");
+    await loadManageNames();
     if (state.tab === "calendar") renderTab();
     await refreshNews(true);
   }
@@ -470,7 +482,10 @@
   function canManageBooking(b) {
     const myName = (state.profile && state.profile.full_name || "").trim().toLowerCase();
     const mine = !!myName && (b.guest_name || "").trim().toLowerCase() === myName;
-    return state.isOwner || b.user_id === state.user.id || mine;
+    // Owner can edit any; you can edit your own; and anyone the family tree
+    // grants edit power over (direct children of a ticked parent).
+    const viaTree = !!(state._manageNames && state._manageNames[normKey(b.guest_name)]);
+    return state.isOwner || b.user_id === state.user.id || mine || viaTree;
   }
   function bookingCard(b) {
     const myName = (state.profile && state.profile.full_name || "").trim().toLowerCase();
@@ -783,9 +798,10 @@
       '<div class="segmented">' +
         '<button data-act="priv-tab" data-pt="upkeep" class="' + (pt === "upkeep" ? "active" : "") + '">🗓️ Upkeep</button>' +
         '<button data-act="priv-tab" data-pt="costs" class="' + (pt === "costs" ? "active" : "") + '">🧾 Costs</button>' +
+        '<button data-act="priv-tab" data-pt="family" class="' + (pt === "family" ? "active" : "") + '">🌳 Family</button>' +
       "</div>" +
       '<div id="priv-body"><div class="loading"><div class="spin"></div>Loading…</div></div>';
-    if (pt === "costs") viewCosts(); else viewUpkeep();
+    if (pt === "costs") viewCosts(); else if (pt === "family") viewFamily(); else viewUpkeep();
   }
   function setPrivTab(pt) { state.privTab = pt; viewMaintenance(); window.scrollTo(0, 0); }
 
@@ -982,6 +998,102 @@
     if (error) { toast(error.message, "err"); return; } toast("Deleted."); viewCosts();
   }
 
+  /* ---- Family tree (owner builds it; controls who can edit whose dates) ---- */
+  function famChildren(rows) {
+    const kids = {};
+    rows.forEach((r) => { const p = r.parent_id || "__root__"; (kids[p] = kids[p] || []).push(r); });
+    Object.keys(kids).forEach((k) => kids[k].sort((a, b) => (a.name || "").localeCompare(b.name || "")));
+    return kids;
+  }
+  async function viewFamily() {
+    const { data, error } = await sb.from("family_tree").select("*");
+    const body = privBody(); if (!body) return;
+    if (error) { body.innerHTML = errBox(error); return; }
+    const rows = data || [];
+    state._family = {};
+    rows.forEach((r) => { state._family[r.id] = r; });
+    // Stash known booking names so the Add/Edit form can suggest them.
+    try {
+      const { data: bk } = await sb.from("bookings").select("guest_name");
+      state._famNameHints = [...new Set((bk || []).map((b) => (b.guest_name || "").trim()).filter(Boolean))].sort((a, b) => a.localeCompare(b));
+    } catch (e) { state._famNameHints = []; }
+    const kids = famChildren(rows);
+    const renderNode = (r, depth) => {
+      const childList = kids[r.id] || [];
+      const hasKids = childList.length > 0;
+      const col = colorForName(r.name);
+      return '<div class="fam-node" style="margin-left:' + (depth * 16) + 'px">' +
+        '<div class="card fam-card">' +
+          '<div class="row" style="align-items:center;gap:8px">' +
+            '<span class="color-chip" style="background:' + col + ';color:' + textOn(col) + '">' + esc(initialsOf(r.name)) + "</span>" +
+            '<div style="flex:1;min-width:0"><h3 style="font-size:15px;margin:0">' + esc(r.name) + "</h3>" +
+              '<div class="tiny muted">' + (hasKids ? childList.length + " directly below" : "no one below") + "</div></div>" +
+            '<button class="btn ghost sm" data-act="fam-edit" data-id="' + r.id + '">Edit</button>' +
+            '<button class="btn ghost sm" data-act="del-fam-person" data-id="' + r.id + '">✕</button>' +
+          "</div>" +
+          (hasKids
+            ? '<label class="fam-check"><input type="checkbox" data-act="toggle-fam-edit" data-id="' + r.id + '"' + (r.can_edit_children ? " checked" : "") + " /> " +
+                "Can edit the dates of the " + childList.length + " " + (childList.length === 1 ? "person" : "people") + " directly below</label>"
+            : "") +
+        "</div>" +
+        childList.map((c) => renderNode(c, depth + 1)).join("") +
+      "</div>";
+    };
+    const roots = kids["__root__"] || [];
+    body.innerHTML =
+      '<p class="muted small" style="margin-top:-4px">Build the family tree. Tick a person to let them edit the dates of the people <b>directly under</b> them. Names should match how stays are booked (e.g. “Deb &amp; Vic”).</p>' +
+      (rows.length
+        ? roots.map((r) => renderNode(r, 0)).join("")
+        : '<div class="empty"><div class="big">🌳</div>No one added yet.<br>Tap the + to add the first person.</div>');
+    fab("fam-add", "Add person");
+  }
+  function familyPersonForm(r) {
+    const isEdit = !!r; r = r || {};
+    const all = Object.values(state._family || {});
+    // Can't parent someone to themselves or to their own descendant (no loops).
+    const invalid = new Set();
+    if (isEdit) {
+      invalid.add(r.id);
+      const collect = (pid) => all.filter((x) => x.parent_id === pid).forEach((x) => { invalid.add(x.id); collect(x.id); });
+      collect(r.id);
+    }
+    const parentOpts = ['<option value="">— No one (top of the tree) —</option>']
+      .concat(all.filter((x) => !invalid.has(x.id)).sort((a, b) => (a.name || "").localeCompare(b.name || ""))
+        .map((x) => '<option value="' + x.id + '"' + (r.parent_id === x.id ? " selected" : "") + ">" + esc(x.name) + "</option>")).join("");
+    const hints = (state._famNameHints || []);
+    const datalist = '<datalist id="fp-names">' + hints.map((n) => '<option value="' + esc(n) + '"></option>').join("") + "</datalist>";
+    openModal(
+      '<div class="modal-head"><h2>' + (isEdit ? "Edit person" : "Add a person") + '</h2><div class="spacer"></div><button class="x" data-act="close">×</button></div>' +
+      '<div class="field"><label>Name (match the booking name)</label><input id="fp-name" list="fp-names" value="' + esc(r.name || "") + '" placeholder="e.g. Deb &amp; Vic" />' + datalist + "</div>" +
+      '<div class="field"><label>Who are they under?</label><select id="fp-parent">' + parentOpts + "</select>" +
+        '<p class="tiny muted" style="margin-top:6px">Their “parent” is the person who can be given power to edit <i>their</i> dates.</p></div>' +
+      '<div class="actions"><button class="btn ghost" data-act="close">Cancel</button><button class="btn" data-act="save-fam-person" data-id="' + (r.id || "") + '">Save</button></div>'
+    );
+    document.getElementById("fp-name").focus();
+  }
+  async function saveFamilyPerson(id) {
+    const name = (document.getElementById("fp-name").value || "").trim();
+    if (!name) { toast("Add a name.", "err"); return; }
+    const parent_id = document.getElementById("fp-parent").value || null;
+    const row = { name, parent_id };
+    const { error } = id
+      ? await sb.from("family_tree").update(row).eq("id", id)
+      : await sb.from("family_tree").insert(row);
+    if (error) { toast(error.message, "err"); return; }
+    closeModal(); toast("Saved."); viewFamily();
+  }
+  async function toggleFamEdit(id, checked) {
+    const { error } = await sb.from("family_tree").update({ can_edit_children: checked }).eq("id", id);
+    if (error) { toast(error.message, "err"); viewFamily(); return; }
+    if (state._family && state._family[id]) state._family[id].can_edit_children = checked;
+    toast(checked ? "Edit access granted." : "Edit access removed.");
+  }
+  async function delFamilyPerson(id) {
+    const { error } = await sb.from("family_tree").delete().eq("id", id);
+    if (error) { toast(error.message, "err"); return; }
+    toast("Removed."); viewFamily();
+  }
+
   /* ---------------- NEWS ---------------- */
   async function refreshNews(popupIfNew) {
     const { data } = await sb.from("news").select("*").order("created_at", { ascending: false });
@@ -1104,6 +1216,7 @@
     state.profile.full_name = name;
     const who = document.querySelector(".who"); if (who) who.textContent = firstName();
     closeModal(); toast("Saved.");
+    await loadManageNames();
     if (state.tab === "calendar") renderTab();
   }
 
@@ -1202,6 +1315,12 @@
       "save-maint": saveMaint,
       "del-maint": () => confirmDialog("Delete this record?", () => delMaint(id)),
       "toggle-year": () => toggleYear(el.dataset.year),
+      // private: family tree
+      "fam-add": () => familyPersonForm(),
+      "fam-edit": () => familyPersonForm((state._family || {})[id]),
+      "save-fam-person": () => saveFamilyPerson(el.dataset.id || null),
+      "toggle-fam-edit": () => toggleFamEdit(id, !!el.checked),
+      "del-fam-person": () => confirmDialog("Remove this person from the family tree? (Anyone under them stays, just unlinked.)", () => delFamilyPerson(id), "Remove"),
       // private: sub-tabs + upkeep schedule
       "priv-tab": () => setPrivTab(el.dataset.pt),
       "add-upkeep": () => upkeepForm(),

@@ -309,6 +309,21 @@ a { color: var(--blue-light); }
 .year-body .card .muted, .year-body .card .tiny, .year-body .card .small { color: rgba(255,255,255,.8); }
 .year-body .card .btn.ghost { border-color: rgba(255,255,255,.35); color: #fff; }
 
+/* Family tree */
+.fam-node { position: relative; }
+.fam-node .fam-node::before {
+  content: ""; position: absolute; left: -9px; top: -8px; bottom: 50%;
+  border-left: 2px solid var(--line); border-bottom: 2px solid var(--line);
+  width: 9px; border-bottom-left-radius: 8px;
+}
+.fam-card { margin-bottom: 10px; }
+.fam-check {
+  display: flex; align-items: flex-start; gap: 9px; margin-top: 11px;
+  padding-top: 11px; border-top: 1px dashed var(--line);
+  font-size: 13.5px; color: var(--text); line-height: 1.35; cursor: pointer;
+}
+.fam-check input[type="checkbox"] { width: 20px; height: 20px; flex: 0 0 auto; margin: 0; accent-color: var(--green); cursor: pointer; }
+
 /* Upkeep schedule */
 .upkeep-meta { display: flex; flex-direction: column; gap: 2px; margin-top: 8px; font-size: 13px; color: var(--muted); }
 .upkeep-meta .k b { color: var(--text); font-weight: 600; }
