@@ -1012,11 +1012,15 @@
     const rows = data || [];
     state._family = {};
     rows.forEach((r) => { state._family[r.id] = r; });
-    // Stash known booking names so the Add/Edit form can suggest them.
+    // Stash known booking names + family emails so the Add/Edit form can suggest them.
     try {
       const { data: bk } = await sb.from("bookings").select("guest_name");
       state._famNameHints = [...new Set((bk || []).map((b) => (b.guest_name || "").trim()).filter(Boolean))].sort((a, b) => a.localeCompare(b));
     } catch (e) { state._famNameHints = []; }
+    try {
+      const { data: mm } = await sb.from("members").select("email");
+      state._memberEmails = [...new Set((mm || []).map((m) => (m.email || "").trim()).filter(Boolean))].sort((a, b) => a.localeCompare(b));
+    } catch (e) { state._memberEmails = []; }
     const kids = famChildren(rows);
     const renderNode = (r, depth) => {
       const childList = kids[r.id] || [];
@@ -1027,7 +1031,9 @@
           '<div class="row" style="align-items:center;gap:8px">' +
             '<span class="color-chip" style="background:' + col + ';color:' + textOn(col) + '">' + esc(initialsOf(r.name)) + "</span>" +
             '<div style="flex:1;min-width:0"><h3 style="font-size:15px;margin:0">' + esc(r.name) + "</h3>" +
-              '<div class="tiny muted">' + (hasKids ? childList.length + " directly below" : "no one below") + "</div></div>" +
+              '<div class="tiny muted" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' +
+                (r.email ? "📧 " + esc(r.email) : '<span style="opacity:.75">no email — matched by name</span>') +
+                " · " + (hasKids ? childList.length + " directly below" : "no one below") + "</div></div>" +
             '<button class="btn ghost sm" data-act="fam-edit" data-id="' + r.id + '">Edit</button>' +
             '<button class="btn ghost sm" data-act="del-fam-person" data-id="' + r.id + '">✕</button>' +
           "</div>" +
@@ -1041,7 +1047,7 @@
     };
     const roots = kids["__root__"] || [];
     body.innerHTML =
-      '<p class="muted small" style="margin-top:-4px">Build the family tree. Tick a person to let them edit the dates of the people <b>directly under</b> them. Names should match how stays are booked (e.g. “Deb &amp; Vic”).</p>' +
+      '<p class="muted small" style="margin-top:-4px">Build the family tree. Tick a person to let them edit the dates of the people <b>directly under</b> them. Add each person\'s <b>login email</b> so they\'re matched reliably; the <b>name</b> should match how their stays are booked (e.g. “Deb &amp; Vic”).</p>' +
       (rows.length
         ? roots.map((r) => renderNode(r, 0)).join("")
         : '<div class="empty"><div class="big">🌳</div>No one added yet.<br>Tap the + to add the first person.</div>');
@@ -1062,9 +1068,13 @@
         .map((x) => '<option value="' + x.id + '"' + (r.parent_id === x.id ? " selected" : "") + ">" + esc(x.name) + "</option>")).join("");
     const hints = (state._famNameHints || []);
     const datalist = '<datalist id="fp-names">' + hints.map((n) => '<option value="' + esc(n) + '"></option>').join("") + "</datalist>";
+    const emails = (state._memberEmails || []);
+    const emailList = '<datalist id="fp-emails">' + emails.map((n) => '<option value="' + esc(n) + '"></option>').join("") + "</datalist>";
     openModal(
       '<div class="modal-head"><h2>' + (isEdit ? "Edit person" : "Add a person") + '</h2><div class="spacer"></div><button class="x" data-act="close">×</button></div>' +
       '<div class="field"><label>Name (match the booking name)</label><input id="fp-name" list="fp-names" value="' + esc(r.name || "") + '" placeholder="e.g. Deb &amp; Vic" />' + datalist + "</div>" +
+      '<div class="field"><label>Login email <span class="muted">(recommended)</span></label><input id="fp-email" type="email" inputmode="email" list="fp-emails" value="' + esc(r.email || "") + '" placeholder="name@example.com" />' + emailList +
+        '<p class="tiny muted" style="margin-top:6px">The email they sign in with. If set, we match this person by email (reliable). Leave blank to match by the name above.</p></div>' +
       '<div class="field"><label>Who are they under?</label><select id="fp-parent">' + parentOpts + "</select>" +
         '<p class="tiny muted" style="margin-top:6px">Their “parent” is the person who can be given power to edit <i>their</i> dates.</p></div>' +
       '<div class="actions"><button class="btn ghost" data-act="close">Cancel</button><button class="btn" data-act="save-fam-person" data-id="' + (r.id || "") + '">Save</button></div>'
@@ -1075,7 +1085,8 @@
     const name = (document.getElementById("fp-name").value || "").trim();
     if (!name) { toast("Add a name.", "err"); return; }
     const parent_id = document.getElementById("fp-parent").value || null;
-    const row = { name, parent_id };
+    const email = (document.getElementById("fp-email").value || "").trim().toLowerCase() || null;
+    const row = { name, parent_id, email };
     const { error } = id
       ? await sb.from("family_tree").update(row).eq("id", id)
       : await sb.from("family_tree").insert(row);
