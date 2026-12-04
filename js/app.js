@@ -205,9 +205,14 @@
   // the owner's family tree. Keyed by normalized name for quick lookup.
   async function loadManageNames() {
     state._manageNames = {};
+    state._editAll = false;
     try {
       const { data } = await sb.rpc("my_manageable_names");
       (data || []).forEach((n) => { if (n) state._manageNames[normKey(n)] = 1; });
+    } catch (e) {}
+    try {
+      const { data: all } = await sb.rpc("can_edit_any_booking");
+      state._editAll = !!all;
     } catch (e) {}
   }
 
@@ -480,12 +485,14 @@
   }
 
   function canManageBooking(b) {
+    // App owner and cabin stewards can edit every stay.
+    if (state.isOwner || state._editAll) return true;
     const myName = (state.profile && state.profile.full_name || "").trim().toLowerCase();
     const mine = !!myName && (b.guest_name || "").trim().toLowerCase() === myName;
-    // Owner can edit any; you can edit your own; and anyone the family tree
-    // grants edit power over (direct children of a ticked parent).
+    // You can edit your own; plus anyone the family tree grants you (your whole
+    // branch below a ticked node).
     const viaTree = !!(state._manageNames && state._manageNames[normKey(b.guest_name)]);
-    return state.isOwner || b.user_id === state.user.id || mine || viaTree;
+    return b.user_id === state.user.id || mine || viaTree;
   }
   function bookingCard(b) {
     const myName = (state.profile && state.profile.full_name || "").trim().toLowerCase();
@@ -1022,24 +1029,29 @@
       state._memberEmails = [...new Set((mm || []).map((m) => (m.email || "").trim()).filter(Boolean))].sort((a, b) => a.localeCompare(b));
     } catch (e) { state._memberEmails = []; }
     const kids = famChildren(rows);
+    const countDesc = (id) => (kids[id] || []).reduce((s, c) => s + 1 + countDesc(c.id), 0);
     const renderNode = (r, depth) => {
       const childList = kids[r.id] || [];
       const hasKids = childList.length > 0;
+      const descN = countDesc(r.id);
       const col = colorForName(r.name);
       return '<div class="fam-node" style="margin-left:' + (depth * 16) + 'px">' +
         '<div class="card fam-card">' +
           '<div class="row" style="align-items:center;gap:8px">' +
             '<span class="color-chip" style="background:' + col + ';color:' + textOn(col) + '">' + esc(initialsOf(r.name)) + "</span>" +
-            '<div style="flex:1;min-width:0"><h3 style="font-size:15px;margin:0">' + esc(r.name) + "</h3>" +
+            '<div style="flex:1;min-width:0"><h3 style="font-size:15px;margin:0">' + esc(r.name) +
+              (r.can_edit_all ? ' <span class="pill done">Steward</span>' : "") + "</h3>" +
               '<div class="tiny muted" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' +
                 ((r.emails && r.emails.length) ? "📧 " + esc(r.emails.join(", ")) : '<span style="opacity:.75">no email — matched by name</span>') +
-                " · " + (hasKids ? childList.length + " directly below" : "no one below") + "</div></div>" +
+                " · " + (hasKids ? descN + " below" : "no one below") + "</div></div>" +
             '<button class="btn ghost sm" data-act="fam-edit" data-id="' + r.id + '">Edit</button>' +
             '<button class="btn ghost sm" data-act="del-fam-person" data-id="' + r.id + '">✕</button>' +
           "</div>" +
+          '<label class="fam-check"><input type="checkbox" data-act="toggle-fam-all" data-id="' + r.id + '"' + (r.can_edit_all ? " checked" : "") + " /> " +
+            "<span><b>Cabin steward</b> — can edit <b>every</b> stay in the cabin</span></label>" +
           (hasKids
             ? '<label class="fam-check"><input type="checkbox" data-act="toggle-fam-edit" data-id="' + r.id + '"' + (r.can_edit_children ? " checked" : "") + " /> " +
-                "Can edit the dates of the " + childList.length + " " + (childList.length === 1 ? "person" : "people") + " directly below</label>"
+                "<span>Can edit the dates of <b>everyone below them</b> (" + descN + " " + (descN === 1 ? "person" : "people") + ")</span></label>"
             : "") +
         "</div>" +
         childList.map((c) => renderNode(c, depth + 1)).join("") +
@@ -1047,7 +1059,7 @@
     };
     const roots = kids["__root__"] || [];
     body.innerHTML =
-      '<p class="muted small" style="margin-top:-4px">Build the family tree. Tick a person to let them edit the dates of the people <b>directly under</b> them. Add each person\'s <b>login email</b> so they\'re matched reliably; the <b>name</b> should match how their stays are booked (e.g. “Deb &amp; Vic”).</p>' +
+      '<p class="muted small" style="margin-top:-4px">Build the family tree. Ticking <b>“everyone below them”</b> lets a person edit the dates of their whole branch, all the way down. <b>Cabin steward</b> lets a person edit <i>every</i> stay (not the Private tab). Add each person\'s <b>login email</b> so they\'re matched reliably; the <b>name</b> should match how their stays are booked.</p>' +
       (rows.length
         ? roots.map((r) => renderNode(r, 0)).join("")
         : '<div class="empty"><div class="big">🌳</div>No one added yet.<br>Tap the + to add the first person.</div>');
@@ -1100,6 +1112,13 @@
     if (error) { toast(error.message, "err"); viewFamily(); return; }
     if (state._family && state._family[id]) state._family[id].can_edit_children = checked;
     toast(checked ? "Edit access granted." : "Edit access removed.");
+  }
+  async function toggleFamAll(id, checked) {
+    const { error } = await sb.from("family_tree").update({ can_edit_all: checked }).eq("id", id);
+    if (error) { toast(error.message, "err"); viewFamily(); return; }
+    if (state._family && state._family[id]) state._family[id].can_edit_all = checked;
+    viewFamily(); // refresh the Steward badge
+    toast(checked ? "Cabin steward — can edit every stay." : "Steward access removed.");
   }
   async function delFamilyPerson(id) {
     const { error } = await sb.from("family_tree").delete().eq("id", id);
@@ -1333,6 +1352,7 @@
       "fam-edit": () => familyPersonForm((state._family || {})[id]),
       "save-fam-person": () => saveFamilyPerson(el.dataset.id || null),
       "toggle-fam-edit": () => toggleFamEdit(id, !!el.checked),
+      "toggle-fam-all": () => toggleFamAll(id, !!el.checked),
       "del-fam-person": () => confirmDialog("Remove this person from the family tree? (Anyone under them stays, just unlinked.)", () => delFamilyPerson(id), "Remove"),
       // private: sub-tabs + upkeep schedule
       "priv-tab": () => setPrivTab(el.dataset.pt),
